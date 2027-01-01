@@ -10,9 +10,10 @@ import co.aospa.xiaomiparts.charging.SmartCharge.State
 /** Serialized with SmartCharge. A speed preference lives only for this cable session. */
 internal class BypassSession(
     private val charge: SmartCharge,
-    private val speed: (Mode?) -> Snapshot,
+    private val speed: (Mode?, () -> Boolean) -> Snapshot,
 ) {
-    private var paused: Mode? = null
+    private class Paused(val mode: Mode, val sameCable: () -> Boolean)
+    private var paused: Paused? = null
 
     private fun Snapshot.boost() = mode?.takeIf { it != Mode.STANDARD && allows(it) }
 
@@ -30,25 +31,30 @@ internal class BypassSession(
     ): State {
         if (disconnected || !supported || !sameCable()) paused = null
         if (enable == true && supported && !owned && !disconnected && sameCable()) {
-            val previous = speed(null).boost()
+            val previous = speed(null, sameCable).boost()
             if (previous != null) {
                 // Clear sport first, then boost. Wait for both firmware readbacks.
-                if (speed(Mode.STANDARD).mode != Mode.STANDARD) return charge.state()
-                paused = previous
+                val cleared = speed(Mode.STANDARD, sameCable)
+                if (cleared.mode != Mode.STANDARD || !sameCable()) return charge.state()
+                paused = Paused(previous, sameCable)
             }
         }
-        val request = if (enable == true && (disconnected || !sameCable())) null else enable
-        val result = charge.update(supported, owned, request, disconnected, saveOwned)
+        val request = enable?.takeIf { !disconnected && sameCable() }
+        var pending = owned
+        val result = charge.update(supported, owned, request, disconnected, sameCable) { value ->
+            saveOwned(value).also { saved -> if (saved) pending = value }
+        }
         if (result == State.ON && sameCable()) return result
 
-        val previous = paused
+        val previous = paused?.takeIf { it.sameCable() }?.mode
         paused = null
-        if (previous != null && owned && enable == false && !disconnected &&
-            result == State.OFF && sameCable()) {
-            val current = speed(null)
+        // A rejected enable can leave us on Standard. Never restore during a late reply.
+        val restore = (owned && request == false) || (!owned && request == true)
+        if (previous != null && restore && !pending && result == State.OFF && sameCable()) {
+            val current = speed(null, sameCable)
             // Never replay a boost after unplug, restart, a changed profile or loss of capability.
             if (current.mode == Mode.STANDARD && current.allows(previous) && sameCable()) {
-                speed(previous)
+                speed(previous, sameCable)
             }
         }
         return result

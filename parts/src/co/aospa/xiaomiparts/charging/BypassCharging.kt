@@ -113,9 +113,9 @@ internal object BypassCharging {
     )
 
     @Volatile private var cableGeneration = 0L
-    private val session = BypassSession(charge) { target ->
+    private val session = BypassSession(charge) { target, sameCable ->
         readSpeed(target, true, app.getSharedPreferences("bypass", Context.MODE_PRIVATE)
-            .getBoolean("owned", false))
+            .getBoolean("owned", false), sameCable)
     }
 
     private fun readInt(file: File): Int? = try {
@@ -138,9 +138,14 @@ internal object BypassCharging {
         app.registerReceiver(object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 when (intent.action) {
-                    Intent.ACTION_POWER_DISCONNECTED -> refresh(release = true)
+                    Intent.ACTION_POWER_DISCONNECTED -> {
+                        speed = ChargeSpeed.Snapshot()
+                        refresh(release = true)
+                    }
                     Intent.ACTION_LOCKED_BOOT_COMPLETED -> refresh()
                     Intent.ACTION_POWER_CONNECTED -> {
+                        cableGeneration++
+                        speed = ChargeSpeed.Snapshot()
                         refresh()
                         // Recheck after the adapter and phone have negotiated the supply.
                         main.postDelayed({ refresh() }, 2500L)
@@ -177,16 +182,20 @@ internal object BypassCharging {
         update(enable, false)
     }
 
-    private fun readSpeed(target: ChargeSpeed.Mode?, supported: Boolean, owned: Boolean) =
-        if (supported && sport.canRead() && sport.canWrite()) {
-            speedControl.update(target, owned)
+    private fun readSpeed(
+        target: ChargeSpeed.Mode?,
+        supported: Boolean,
+        owned: Boolean,
+        sameCable: () -> Boolean,
+    ) = if (supported && sport.canRead() && sport.canWrite()) {
+            speedControl.update(target, owned, sameCable)
         } else ChargeSpeed.Snapshot()
 
     // UI-only poll. Do not run bypass recovery, rebroadcast status or issue writes.
     fun sampleInput(callback: (ChargeSpeed.Input?) -> Unit) {
+        val generation = cableGeneration
         worker.execute {
             val owned = app.getSharedPreferences("bypass", Context.MODE_PRIVATE).getBoolean("owned", false)
-            val snapshot = readSpeed(null, node.canRead() && node.canWrite(), owned)
             val input = if (readInt(usb) == 1) {
                 ChargeSpeed.Input(
                     readInt(chargerType), readInt(powerMax),
@@ -194,9 +203,19 @@ internal object BypassCharging {
                     usbCurrent.takeIf { it.canRead() }?.let(::readInt),
                 )
             } else null
+            val snapshot = if (node.canRead() && node.canWrite() &&
+                sport.canRead() && sport.canWrite()
+            ) {
+                speedControl.inspect(input, owned)
+            } else ChargeSpeed.Snapshot()
             main.post {
-                if (!changingMode) speed = snapshot
-                callback(input)
+                if (generation == cableGeneration && !changingMode) {
+                    speed = snapshot
+                    callback(input)
+                } else {
+                    // Keep the foreground polling loop alive without publishing stale USB data.
+                    callback(null)
+                }
             }
         }
     }
@@ -226,17 +245,19 @@ internal object BypassCharging {
                 }
             }
             val prefs = app.getSharedPreferences("bypass", Context.MODE_PRIVATE)
+            val sameCable = { generation == cableGeneration }
             val result = session.update(
                 supported, prefs.getBoolean("owned", false), enable, release,
-                sameCable = { generation == cableGeneration },
+                sameCable = sameCable,
             ) {
                 // Remember only that we need to resume on disconnect or process restart.
                 prefs.edit().putBoolean("owned", it).commit()
             }
-            val snapshot = readSpeed(target, supported, prefs.getBoolean("owned", false))
+            val snapshot = readSpeed(target, supported, prefs.getBoolean("owned", false), sameCable)
             val finalState = session.display(if (supported) charge.state() else result, snapshot)
             main.post {
                 if (enable != null || target != null) changingMode = false
+                if (generation != cableGeneration) return@post
                 if (target != null) {
                     if (snapshot.mode != target) {
                         Toast.makeText(app, R.string.charging_failed, Toast.LENGTH_SHORT).show()

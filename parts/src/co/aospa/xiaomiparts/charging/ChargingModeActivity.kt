@@ -39,7 +39,15 @@ class ChargingModeFragment : SettingsBasePreferenceFragment() {
     private var generation = 0
     private val poll = Runnable { sample(generation) }
     private lateinit var choices: Map<Mode, SelectorWithWidgetPreference>
-    private val listener: (SmartCharge.State) -> Unit = { updateChoices() }
+    private val listener: (SmartCharge.State) -> Unit = {
+        // Never show a reading from a previous cable alongside a new eligibility decision.
+        if (::input.isInitialized) {
+            input.isVisible = false
+            updateChoices()
+            main.removeCallbacks(poll)
+            if (!BypassCharging.changingMode) sample(++generation) else generation++
+        }
+    }
 
     private fun updateChoices() {
         val speed = BypassCharging.speed
@@ -52,7 +60,9 @@ class ChargingModeFragment : SettingsBasePreferenceFragment() {
         status.setSummary(when (speed.reason) {
             Reason.UNAVAILABLE -> R.string.charging_unavailable
             Reason.BUSY -> R.string.charging_busy
+            Reason.BYPASS -> R.string.charging_bypass_active
             Reason.UNPLUGGED -> R.string.charging_unplugged
+            Reason.UNKNOWN_TYPE -> R.string.charging_unknown_type
             Reason.NORMAL_USB -> R.string.charging_normal_usb
             Reason.FAST_ONLY -> R.string.charging_fast_only
             Reason.READY -> R.string.charging_ready
@@ -82,7 +92,9 @@ class ChargingModeFragment : SettingsBasePreferenceFragment() {
                     getString(R.string.wired_capability, it)
                 } ?: getString(R.string.wired_no_capability)
                 val power = reading.watts?.let {
-                    getString(R.string.wired_power, it)
+                    getString(R.string.wired_power_details, it,
+                        requireNotNull(reading.microvolts) / 1_000_000.0,
+                        requireNotNull(reading.microamps) / 1_000_000.0)
                 } ?: getString(R.string.wired_no_power)
                 input.summary = getString(R.string.wired_reading, getString(kind), capability, power)
             }
@@ -106,8 +118,8 @@ class ChargingModeFragment : SettingsBasePreferenceFragment() {
 
     override fun onResume() {
         super.onResume()
+        // observe immediately dispatches the current state and starts sampling.
         BypassCharging.observe(listener)
-        sample(++generation)
     }
 
     override fun onPause() {

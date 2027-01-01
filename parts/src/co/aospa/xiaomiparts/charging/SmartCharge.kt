@@ -29,12 +29,19 @@ internal class SmartCharge(
     fun request(
         enable: Boolean,
         setOwned: (Boolean) -> Boolean = { true },
+        sameCable: () -> Boolean = { true },
         onEnableTimeout: () -> Unit = {},
     ): State {
         val before = state()
         if (before != (if (enable) State.OFF else State.ON)) return before
         // Record ownership only after the final mode check, just before our own write.
+        if (!sameCable()) return before
         if (enable && !setOwned(true)) return before
+        // Committing ownership can block while the supply or driver state changes.
+        if ((enable && state() != State.OFF) || !sameCable()) {
+            if (enable) setOwned(false)
+            return state()
+        }
         if (!write(if (enable) 3 else 2)) {
             // A rejected enable cannot give us ownership of another client's mode.
             if (enable) setOwned(false)
@@ -46,7 +53,7 @@ internal class SmartCharge(
             current = state()
             if (enable && current == State.ON) {
                 // Cable removal or a charge limit might have raced the request.
-                return if (canEnable()) current else resumeCharging()
+                return if (canEnable() && sameCable()) current else resumeCharging()
             }
             if (!enable && (current == State.OFF || current == State.UNPLUGGED)) return current
         }
@@ -82,9 +89,10 @@ internal class SmartCharge(
         owned: Boolean,
         enable: Boolean?,
         disconnected: Boolean,
+        sameCable: () -> Boolean = { true },
         saveOwned: (Boolean) -> Boolean,
     ): State {
-        if (disconnected || enable == false) resumePending = true
+        if (disconnected || (enable == false && sameCable())) resumePending = true
         if (!supported) return State.UNAVAILABLE
         val before = state()
         if (firstRead) {
@@ -98,11 +106,13 @@ internal class SmartCharge(
         val result = when {
             // Input can disappear without a power-disconnected broadcast.
             owned && before == State.ON && (resumePending || !canEnable()) -> resumeCharging()
-            enable == false && before == State.ON -> request(false)
-            enable == true && before == State.OFF -> {
+            enable == false && before == State.ON -> request(false, sameCable = sameCable)
+            enable == true && !owned && before == State.OFF && sameCable() -> {
                 resumePending = false
                 resumeCheckUsed = false
-                request(true, setOwned = saveOwned) { enableTimedOut = true }
+                request(true, setOwned = saveOwned, sameCable = sameCable) {
+                    enableTimedOut = true
+                }
             }
             else -> before
         }
